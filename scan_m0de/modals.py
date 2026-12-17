@@ -154,6 +154,8 @@ class DiffHistoryModal(ModalScreen[None]):
                 badge = Text("🟢 JOINED", style="green")
             elif change_type == "LEFT":
                 badge = Text("🔴 LEFT", style="red")
+            elif change_type == "PRUNED":
+                badge = Text("🧹 PRUNED", style="dim magenta")
             else:
                 badge = Text(f"🔄 {change_type}", style="yellow")
 

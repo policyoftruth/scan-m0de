@@ -21,7 +21,7 @@ from textual.widgets import (
     Static,
 )
 
-from scan_m0de.db import Database
+from scan_m0de.db import DEFAULT_PRUNE_DAYS, DEFAULT_RANDOMIZED_PRUNE_DAYS, Database
 from scan_m0de.modals import DiffHistoryModal, EditDeviceModal, SubnetModal
 from scan_m0de.scanner import (
     NetworkScanner,
@@ -187,11 +187,19 @@ class ScanModeApp(App):
         Binding("q", "quit", "Quit", show=True),
     ]
 
-    def __init__(self, db_path: Path | None = None, subnet: str | None = None):
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        subnet: str | None = None,
+        prune_days: int = DEFAULT_PRUNE_DAYS,
+        randomized_prune_days: int = DEFAULT_RANDOMIZED_PRUNE_DAYS,
+    ):
         super().__init__()
         self.db = Database(db_path)
         self.iface, detected_subnet = get_default_interface_and_subnet()
         self.subnet = subnet or detected_subnet
+        self.prune_days = prune_days
+        self.randomized_prune_days = randomized_prune_days
         self.is_scanning = False
 
     def compose(self) -> ComposeResult:
@@ -374,11 +382,19 @@ class ScanModeApp(App):
             results = scanner.scan(progress_callback=progress_cb)
 
             # Sync results to SQLite
-            summary = self.db.sync_scan_results(results, self.subnet)
+            summary = self.db.sync_scan_results(
+                results,
+                self.subnet,
+                prune_days=self.prune_days,
+                randomized_prune_days=self.randomized_prune_days,
+            )
 
             self.call_from_thread(self.refresh_table)
 
-            msg = f"Scan finished! Found {summary['total_found']} devices ({summary['new_count']} NEW)."
+            pruned_note = (
+                f", {summary['pruned_count']} stale pruned" if summary.get("pruned_count") else ""
+            )
+            msg = f"Scan finished! Found {summary['total_found']} devices ({summary['new_count']} NEW{pruned_note})."
             self.call_from_thread(
                 self.notify,
                 msg,
@@ -466,6 +482,16 @@ class ScanModeApp(App):
         self.push_screen(SubnetModal(self.subnet), handle_subnet)
 
 
-def run_app(db_path: Path | None = None, subnet: str | None = None):
-    app = ScanModeApp(db_path=db_path, subnet=subnet)
+def run_app(
+    db_path: Path | None = None,
+    subnet: str | None = None,
+    prune_days: int = DEFAULT_PRUNE_DAYS,
+    randomized_prune_days: int = DEFAULT_RANDOMIZED_PRUNE_DAYS,
+):
+    app = ScanModeApp(
+        db_path=db_path,
+        subnet=subnet,
+        prune_days=prune_days,
+        randomized_prune_days=randomized_prune_days,
+    )
     app.run()

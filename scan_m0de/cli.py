@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from scan_m0de.app import run_app
-from scan_m0de.db import Database
+from scan_m0de.db import DEFAULT_PRUNE_DAYS, DEFAULT_RANDOMIZED_PRUNE_DAYS, Database
 from scan_m0de.scanner import NetworkScanner, ScanPermissionError, validate_subnet
 
 # Characters that spreadsheet applications interpret as formula prefixes (CWE-1236)
@@ -77,8 +77,32 @@ def main():
         help="Download/update the IEEE OUI vendor database and exit",
     )
     parser.add_argument("--oui-stats", action="store_true", help="Show OUI database stats and exit")
+    parser.add_argument(
+        "--prune-days",
+        type=int,
+        default=DEFAULT_PRUNE_DAYS,
+        help=f"Auto-prune unlabeled offline devices not seen for N days (default: {DEFAULT_PRUNE_DAYS}; 0 to disable)",
+    )
+    parser.add_argument(
+        "--randomized-prune-days",
+        type=int,
+        default=DEFAULT_RANDOMIZED_PRUNE_DAYS,
+        help=f"Auto-prune unlabeled offline randomized-MAC devices not seen for N days (default: {DEFAULT_RANDOMIZED_PRUNE_DAYS}; 0 to disable)",
+    )
+    parser.add_argument(
+        "--no-prune",
+        action="store_true",
+        help="Disable automatic pruning of stale unlabeled offline devices",
+    )
 
     args = parser.parse_args()
+
+    if args.prune_days < 0 or args.randomized_prune_days < 0:
+        print("❌ Prune day thresholds must be >= 0.", file=sys.stderr)
+        sys.exit(1)
+
+    prune_days = 0 if args.no_prune else args.prune_days
+    randomized_prune_days = 0 if args.no_prune else args.randomized_prune_days
 
     # Validate subnet early if provided
     if args.subnet:
@@ -161,14 +185,25 @@ def main():
         except ScanPermissionError as e:
             print(f"❌ {e}", file=sys.stderr)
             sys.exit(1)
-        summary = db.sync_scan_results(devices, scanner.subnet)
+        summary = db.sync_scan_results(
+            devices,
+            scanner.subnet,
+            prune_days=prune_days,
+            randomized_prune_days=randomized_prune_days,
+        )
+        pruned_note = f", {summary['pruned_count']} pruned" if summary.get("pruned_count") else ""
         print(
-            f"✅ Headless scan complete! Found {summary['total_found']} devices ({summary['new_count']} NEW, {summary['diff_count']} diff events)."
+            f"✅ Headless scan complete! Found {summary['total_found']} devices ({summary['new_count']} NEW, {summary['diff_count']} diff events{pruned_note})."
         )
         sys.exit(0)
 
     # Launch Textual TUI
-    run_app(db_path=args.db, subnet=args.subnet)
+    run_app(
+        db_path=args.db,
+        subnet=args.subnet,
+        prune_days=prune_days,
+        randomized_prune_days=randomized_prune_days,
+    )
 
 
 if __name__ == "__main__":

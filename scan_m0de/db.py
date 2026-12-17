@@ -5,12 +5,17 @@ from __future__ import annotations
 import ipaddress
 import sqlite3
 import stat
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 DATA_DIR = Path.home() / ".local" / "share" / "scan-m0de"
 DEFAULT_DB_PATH = DATA_DIR / "devices.db"
+
+# Default auto-pruning thresholds for unlabeled offline devices (0 disables pruning)
+DEFAULT_PRUNE_DAYS = 30
+DEFAULT_RANDOMIZED_PRUNE_DAYS = 7
+RANDOMIZED_MAC_VENDOR = "Private/Randomized MAC"
 
 
 def resolve_db_path(custom_path: Path | None = None) -> Path:
@@ -108,14 +113,128 @@ class Database:
             """)
             conn.commit()
 
+    def _parse_timestamp(self, raw_ts: str) -> datetime | None:
+        """Parse an ISO-8601 timestamp string into a datetime object, or None if invalid."""
+        if not raw_ts:
+            return None
+        try:
+            return datetime.fromisoformat(raw_ts)
+        except ValueError:
+            return None
+
+    def _prune_stale_in_cursor(
+        self,
+        cursor: sqlite3.Cursor,
+        *,
+        stale_days: int = DEFAULT_PRUNE_DAYS,
+        randomized_days: int = DEFAULT_RANDOMIZED_PRUNE_DAYS,
+        scan_id: int | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Delete stale unlabeled offline devices using an existing DB cursor.
+
+        Devices with a non-empty `custom_label` or `notes`, or currently online,
+        are always protected and never auto-pruned.
+        """
+        if stale_days <= 0 and randomized_days <= 0:
+            return []
+
+        now_dt = now if now is not None else datetime.now().astimezone()
+        now_iso = now_dt.isoformat(timespec="seconds")
+
+        cursor.execute(
+            """
+            SELECT mac, ip, vendor, custom_label, notes, last_seen
+            FROM devices
+            WHERE is_online = 0
+            """
+        )
+        candidates = [dict(row) for row in cursor.fetchall()]
+
+        pruned: list[dict[str, Any]] = []
+        for dev in candidates:
+            if (dev.get("custom_label") or "").strip() or (dev.get("notes") or "").strip():
+                continue
+
+            last_seen_dt = self._parse_timestamp(dev.get("last_seen", ""))
+            if last_seen_dt is None:
+                continue
+
+            # Align timezone awareness if legacy naive timestamps exist
+            ref_now = now_dt if last_seen_dt.tzinfo is not None else now_dt.replace(tzinfo=None)
+            age = ref_now - last_seen_dt
+
+            is_randomized = dev.get("vendor") == RANDOMIZED_MAC_VENDOR
+            if is_randomized and randomized_days > 0:
+                threshold_days = randomized_days
+            elif stale_days > 0:
+                threshold_days = stale_days
+            else:
+                continue
+
+            if age >= timedelta(days=threshold_days):
+                pruned.append(dev)
+
+        if not pruned:
+            return []
+
+        cursor.executemany(
+            "DELETE FROM devices WHERE mac = ?",
+            [(dev["mac"],) for dev in pruned],
+        )
+
+        if scan_id is not None:
+            prune_diffs = [
+                (
+                    scan_id,
+                    dev["mac"],
+                    "PRUNED",
+                    f"Auto-pruned stale unlabeled device (was at {dev['ip']}, last seen {dev['last_seen']})",
+                    now_iso,
+                )
+                for dev in pruned
+            ]
+            cursor.executemany(
+                "INSERT INTO scan_diffs (scan_id, mac, change_type, details, timestamp) VALUES (?, ?, ?, ?, ?)",
+                prune_diffs,
+            )
+
+        return pruned
+
+    def prune_stale_devices(
+        self,
+        stale_days: int = DEFAULT_PRUNE_DAYS,
+        randomized_days: int = DEFAULT_RANDOMIZED_PRUNE_DAYS,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Prune unlabeled offline devices older than the configured day thresholds."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            pruned = self._prune_stale_in_cursor(
+                cursor,
+                stale_days=stale_days,
+                randomized_days=randomized_days,
+                scan_id=None,
+                now=now,
+            )
+            conn.commit()
+            return pruned
+
     def sync_scan_results(
-        self, discovered_devices: list[dict[str, Any]], subnet: str
+        self,
+        discovered_devices: list[dict[str, Any]],
+        subnet: str,
+        *,
+        prune_days: int = DEFAULT_PRUNE_DAYS,
+        randomized_prune_days: int = DEFAULT_RANDOMIZED_PRUNE_DAYS,
     ) -> dict[str, Any]:
         """
         Synchronize scan results with catalog database.
-        Calculates diffs: NEW devices, JOINED (went offline->online), LEFT (went online->offline), IP changes.
+        Calculates diffs: NEW devices, JOINED (went offline->online), LEFT (went online->offline),
+        IP changes, and auto-prunes stale unlabeled offline devices.
         """
-        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        now_dt = datetime.now().astimezone()
+        now = now_dt.isoformat(timespec="seconds")
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
@@ -266,6 +385,15 @@ class Database:
                     diffs,
                 )
 
+            # Auto-prune stale unlabeled offline devices (labeled/noted devices are protected)
+            pruned = self._prune_stale_in_cursor(
+                cursor,
+                stale_days=prune_days,
+                randomized_days=randomized_prune_days,
+                scan_id=scan_id,
+                now=now_dt,
+            )
+
             # Update scan record with new count
             cursor.execute(
                 "UPDATE scans SET new_devices_count = ? WHERE id = ?",
@@ -278,7 +406,8 @@ class Database:
             "scan_id": scan_id,
             "total_found": len(discovered_devices),
             "new_count": len(new_devices),
-            "diff_count": len(diffs),
+            "diff_count": len(diffs) + len(pruned),
+            "pruned_count": len(pruned),
         }
 
     def update_device_label(self, mac: str, label: str, category: str, notes: str):
