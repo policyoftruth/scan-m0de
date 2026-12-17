@@ -3,21 +3,136 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 import re
 import socket
 import ssl
 import struct
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 
 logger = logging.getLogger(__name__)
 
-# SSL context that ignores self-signed certs for local LAN devices (e.g. router web UIs)
+# Maximum response sizes for untrusted LAN HTTP/XML fetches
+MAX_SSDP_XML_BYTES = 65_536
+MAX_HTTP_TITLE_BYTES = 4096
+
+# Reject XML documents containing DTD or entity declarations (defense against entity expansion DoS)
+_XML_DTD_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
+
+# SSL context that ignores self-signed certs for direct LAN IP probes (e.g. router web UIs)
 _NO_VERIFY_SSL = ssl.create_default_context()
 _NO_VERIFY_SSL.check_hostname = False
 _NO_VERIFY_SSL.verify_mode = ssl.CERT_NONE
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP 3xx redirects to prevent SSRF and TLS-bypass pivoting."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Redirects disabled ({code})", headers, fp
+        )
+
+
+_SAFE_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_VERIFY_HTTPS_OPENER = urllib.request.build_opener(
+    _NoRedirectHandler(),
+    urllib.request.HTTPSHandler(context=_NO_VERIFY_SSL),
+)
+
+
+def _read_bounded(resp, max_bytes: int, timeout: float) -> bytes:
+    """Read up to max_bytes from an HTTP response without exceeding a wall-clock timeout."""
+    deadline = time.monotonic() + timeout
+    chunks: list[bytes] = []
+    remaining = max_bytes
+    while remaining > 0:
+        if time.monotonic() >= deadline:
+            break
+        chunk = resp.read(min(remaining, 4096))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _is_safe_ssdp_location(loc: str, expected_ip: str) -> bool:
+    """Validate that an SSDP LOCATION URL points strictly to the responding private LAN IP."""
+    try:
+        parsed = urllib.parse.urlparse(loc)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if not parsed.hostname or parsed.hostname != expected_ip:
+            return False
+        ip_obj = ipaddress.IPv4Address(expected_ip)
+        if (
+            not ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        ):
+            return False
+        # Validate explicit port range if present
+        _ = parsed.port
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_ssdp_xml(raw_xml: bytes) -> dict[str, str]:
+    """Parse UPnP device description XML after rejecting DTD/entity declarations."""
+    if not raw_xml or _XML_DTD_RE.search(raw_xml):
+        return {}
+    dev_info: dict[str, str] = {}
+    xml_root = ET.fromstring(raw_xml)
+    key_map = {
+        "friendlyName": "friendly_name",
+        "modelName": "model_name",
+        "modelNumber": "model_number",
+        "manufacturer": "manufacturer",
+    }
+    for elem in xml_root.iter():
+        tag = elem.tag.split("}")[-1]
+        if tag in key_map and elem.text and elem.text.strip():
+            key = key_map[tag]
+            if key not in dev_info:
+                dev_info[key] = elem.text.strip()
+    return dev_info
+
+
+class _TitleParser(HTMLParser):
+    """Extract text from the first HTML <title> element without regex backtracking."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_title = False
+        self._done = False
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not self._done and tag.lower() == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._in_title and tag.lower() == "title":
+            self._in_title = False
+            self._done = True
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._parts.append(data)
+
+    @property
+    def title(self) -> str:
+        return " ".join("".join(self._parts).split()).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -81,27 +196,12 @@ def probe_ssdp(timeout: float = 1.2) -> dict[str, dict[str, str]]:
             dev_info["server"] = info["server"]
 
         loc = info.get("location")
-        if loc and loc.startswith("http"):
+        if loc and _is_safe_ssdp_location(loc, ip):
             try:
                 req = urllib.request.Request(loc, headers={"User-Agent": "scan-m0de/0.1"})
-                with urllib.request.urlopen(req, timeout=0.8) as resp:
-                    xml_root = ET.fromstring(resp.read())
-                    for elem in xml_root.iter():
-                        tag = elem.tag.split("}")[-1]
-                        if (
-                            tag in ("friendlyName", "modelName", "modelNumber", "manufacturer")
-                            and elem.text
-                            and elem.text.strip()
-                        ):
-                            key_map = {
-                                "friendlyName": "friendly_name",
-                                "modelName": "model_name",
-                                "modelNumber": "model_number",
-                                "manufacturer": "manufacturer",
-                            }
-                            key = key_map[tag]
-                            if key not in dev_info:
-                                dev_info[key] = elem.text.strip()
+                with _SAFE_OPENER.open(req, timeout=0.8) as resp:
+                    raw_xml = _read_bounded(resp, MAX_SSDP_XML_BYTES, timeout=0.8)
+                    dev_info.update(_parse_ssdp_xml(raw_xml))
             except (OSError, urllib.error.URLError, ET.ParseError, TimeoutError):
                 pass
 
@@ -282,8 +382,14 @@ def probe_mdns(timeout: float = 1.2) -> dict[str, dict[str, str]]:
 def fetch_http_title(ip: str, open_ports: list[int], timeout: float = 0.6) -> str:
     """If ports 80, 8080, or 443 are open, quickly grab the HTML <title> tag.
 
+    Redirects are disabled to prevent SSRF or TLS-bypass pivoting to other hosts.
     Returns the stripped title string, or empty string if not found.
     """
+    try:
+        validated_ip = str(ipaddress.IPv4Address(ip))
+    except ValueError:
+        return ""
+
     web_candidates = []
     if 80 in open_ports:
         web_candidates.append(("http", 80))
@@ -293,24 +399,26 @@ def fetch_http_title(ip: str, open_ports: list[int], timeout: float = 0.6) -> st
         web_candidates.append(("https", 443))
 
     for proto, port in web_candidates:
-        url = f"{proto}://{ip}:{port}/"
+        url = f"{proto}://{validated_ip}:{port}/"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "scan-m0de/0.1"})
-            ctx = _NO_VERIFY_SSL if proto == "https" else None
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-                chunk = resp.read(4096).decode("utf-8", errors="ignore")
-                match = re.search(r"<title[^>]*>(.*?)</title>", chunk, re.IGNORECASE | re.DOTALL)
-                if match:
-                    title = " ".join(match.group(1).split()).strip()
-                    # Filter out useless generic titles
-                    if title and title.lower() not in (
-                        "index of /",
-                        "404 not found",
-                        "error",
-                        "untitled",
-                        "loading...",
-                    ):
-                        return title
+            opener = _NO_VERIFY_HTTPS_OPENER if proto == "https" else _SAFE_OPENER
+            with opener.open(req, timeout=timeout) as resp:
+                raw_html = _read_bounded(resp, MAX_HTTP_TITLE_BYTES, timeout=timeout)
+                chunk = raw_html.decode("utf-8", errors="ignore")
+                parser = _TitleParser()
+                parser.feed(chunk)
+                parser.close()
+                title = parser.title
+                # Filter out useless generic titles
+                if title and title.lower() not in (
+                    "index of /",
+                    "404 not found",
+                    "error",
+                    "untitled",
+                    "loading...",
+                ):
+                    return title
         except (OSError, urllib.error.URLError, TimeoutError):
             pass
 

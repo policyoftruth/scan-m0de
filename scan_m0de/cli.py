@@ -1,13 +1,52 @@
 """CLI entry point for scan-m0de: TUI launcher, headless scanner, and exporter."""
 
+from __future__ import annotations
+
 import argparse
+import contextlib
+import csv
 import json
+import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from scan_m0de.app import run_app
 from scan_m0de.db import Database
 from scan_m0de.scanner import NetworkScanner, ScanPermissionError, validate_subnet
+
+# Characters that spreadsheet applications interpret as formula prefixes (CWE-1236)
+CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula prefixes in exported CSV cells."""
+    if (
+        isinstance(value, str)
+        and value
+        and (
+            value.startswith(CSV_FORMULA_TRIGGERS)
+            or value.lstrip().startswith(CSV_FORMULA_TRIGGERS)
+        )
+    ):
+        return f"'{value}"
+    return value
+
+
+def sanitize_csv_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a device dict with all cell values sanitized for CSV export."""
+    return {k: sanitize_csv_cell(v) for k, v in row.items()}
+
+
+def _open_secure_export(path: Path, newline: str | None = None):
+    """Open an export file for writing with owner-only (0600) permissions."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8", newline=newline)
 
 
 def main():
@@ -92,26 +131,25 @@ def main():
             json.dump(devices, sys.stdout, indent=2)
             sys.stdout.write("\n")
         else:
-            with open(args.export_json, "w") as f:
+            with _open_secure_export(args.export_json) as f:
                 json.dump(devices, f, indent=2)
             print(f"✅ Exported {len(devices)} cataloged devices to {args.export_json}")
         sys.exit(0)
 
     if args.export_csv:
-        import csv
-
         devices = db.get_all_devices()
         if devices:
             fieldnames = list(devices[0].keys())
+            safe_rows = [sanitize_csv_row(dev) for dev in devices]
             if str(args.export_csv) == "-":
                 writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
                 writer.writeheader()
-                writer.writerows(devices)
+                writer.writerows(safe_rows)
             else:
-                with open(args.export_csv, "w", newline="") as f:
+                with _open_secure_export(args.export_csv, newline="") as f:
                     writer = csv.DictWriter(f, fieldnames=fieldnames)
                     writer.writeheader()
-                    writer.writerows(devices)
+                    writer.writerows(safe_rows)
                 print(f"✅ Exported {len(devices)} cataloged devices to {args.export_csv}")
         sys.exit(0)
 
