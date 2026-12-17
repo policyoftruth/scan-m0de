@@ -7,7 +7,7 @@ from pathlib import Path
 
 from scan_m0de.app import run_app
 from scan_m0de.db import Database
-from scan_m0de.scanner import NetworkScanner, validate_subnet
+from scan_m0de.scanner import NetworkScanner, ScanPermissionError, validate_subnet
 
 
 def main():
@@ -118,7 +118,11 @@ def main():
     if args.scan_only:
         print("⚡ Running headless network scan...")
         scanner = NetworkScanner(args.subnet)
-        devices = scanner.scan()
+        try:
+            devices = scanner.scan()
+        except ScanPermissionError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            sys.exit(1)
         summary = db.sync_scan_results(devices, scanner.subnet)
         print(
             f"✅ Headless scan complete! Found {summary['total_found']} devices ({summary['new_count']} NEW, {summary['diff_count']} diff events)."

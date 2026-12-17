@@ -32,8 +32,12 @@ git clone https://github.com/policyoftruth/scan-m0de.git
 cd scan-m0de
 
 # Install globally in editable mode (so git pulls / edits take effect immediately)
-uv tool install --editable .
-# or with pipx:
+# On macOS, use Apple's OS Python (/usr/bin/python3) so macOS Local Network Privacy
+# doesn't filter ARP table output for ad-hoc-signed third-party Python binaries:
+uv tool install --python /usr/bin/python3 --editable .
+
+# On Linux (or with pipx):
+# uv tool install --editable .
 # pipx install --editable .
 
 # Download the full IEEE vendor database (optional but recommended)
@@ -46,6 +50,7 @@ scan-m0de --update-oui
 git clone https://github.com/policyoftruth/scan-m0de.git
 cd scan-m0de
 
+# Use /usr/bin/python3 on macOS (see Requirements & Permissions below)
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
@@ -138,7 +143,13 @@ No API keys. No cloud lookups. No third-party network libraries or root privileg
 - **Python 3.9+**
 - **macOS or Linux** — Windows is not supported and has no plans to be. If you're scanning networks from Windows, we respect your life choices but can't help you here. 🪟❌
 - System `ping` and `arp` binaries (pre-installed on macOS; on Linux install `net-tools` if `arp` is missing)
-- On macOS, your terminal may request **Local Network** permission on first run
+- **macOS Local Network Privacy:**
+  - Your terminal app must have **Local Network** access enabled in **System Settings → Privacy & Security → Local Network**.
+  - On modern macOS (27+), the kernel strips ARP table (`arp -an`) entries for ad-hoc-signed third-party Python binaries (such as Homebrew or `uv`-managed Python). Install `scan-m0de` with Apple's OS Python (`/usr/bin/python3` from Xcode Command Line Tools):
+    ```bash
+    uv tool install --reinstall --python /usr/bin/python3 --editable .
+    ```
+  - If macOS blocks ARP access, `scan-m0de` will now abort with a permission error instead of overwriting your catalog with all devices marked offline.
 
 ---
 

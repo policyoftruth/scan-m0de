@@ -23,7 +23,11 @@ from textual.widgets import (
 
 from scan_m0de.db import Database
 from scan_m0de.modals import DiffHistoryModal, EditDeviceModal, SubnetModal
-from scan_m0de.scanner import NetworkScanner, get_default_interface_and_subnet
+from scan_m0de.scanner import (
+    NetworkScanner,
+    ScanPermissionError,
+    get_default_interface_and_subnet,
+)
 
 APP_CSS = """
 Screen {
@@ -372,10 +376,6 @@ class ScanModeApp(App):
             # Sync results to SQLite
             summary = self.db.sync_scan_results(results, self.subnet)
 
-            self.call_from_thread(setattr, scan_btn, "disabled", False)
-            self.call_from_thread(setattr, scan_btn, "label", "⚡ Scan Now")
-            self.call_from_thread(setattr, progress.styles, "display", "none")
-
             self.call_from_thread(self.refresh_table)
 
             msg = f"Scan finished! Found {summary['total_found']} devices ({summary['new_count']} NEW)."
@@ -385,7 +385,21 @@ class ScanModeApp(App):
                 title="Scan Complete",
                 severity="information" if summary["new_count"] == 0 else "warning",
             )
+        except ScanPermissionError as e:
+            self.call_from_thread(
+                self.notify,
+                str(e),
+                title="Scan Blocked by macOS Permissions",
+                severity="error",
+                timeout=10,
+            )
         finally:
+            with contextlib.suppress(Exception):
+                scan_btn = self.query_one("#scan_btn", Button)
+                progress = self.query_one("#progress_bar", ProgressBar)
+                self.call_from_thread(setattr, scan_btn, "disabled", False)
+                self.call_from_thread(setattr, scan_btn, "label", "⚡ Scan Now")
+                self.call_from_thread(setattr, progress.styles, "display", "none")
             self.is_scanning = False
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:

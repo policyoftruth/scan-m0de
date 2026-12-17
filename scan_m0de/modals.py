@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Optional
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -26,7 +26,7 @@ CATEGORIES = [
 ]
 
 
-class EditDeviceModal(ModalScreen[dict[str, str] | None]):
+class EditDeviceModal(ModalScreen[Optional[dict[str, str]]]):
     """Modal dialog to edit device custom label, category, and notes."""
 
     BINDINGS: ClassVar[list[Binding]] = [
@@ -171,7 +171,7 @@ class DiffHistoryModal(ModalScreen[None]):
         self.dismiss(None)
 
 
-class SubnetModal(ModalScreen[str | None]):
+class SubnetModal(ModalScreen[Optional[str]]):
     """Modal dialog to select or enter subnet."""
 
     BINDINGS: ClassVar[list[Binding]] = [

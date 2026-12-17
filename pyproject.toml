@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "scan-m0de"
 version = "0.1.0"
 description = "Local network device cataloger, scanner, and TUI with SQLite flatfile diff tracking."
-authors = [{name = "Antigravity User"}]
+authors = [{name = "nulldivided"}]
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [

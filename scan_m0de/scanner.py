@@ -72,11 +72,16 @@ def get_default_interface_and_subnet() -> tuple[str, str]:
         return "eth0", "192.168.1.0/24"
 
 
+class ScanPermissionError(RuntimeError):
+    """Raised when the OS blocks ARP table access or local network probing."""
+
+
 def parse_system_arp_table() -> dict[str, str]:
-    """Parse local OS ARP table (`arp -a`) into a dictionary mapping IP -> MAC (uppercase)."""
+    """Parse local OS ARP table (`arp -an` on Unix, `arp -a` on Windows) into IP -> MAC (uppercase)."""
     arp_map = {}
+    cmd = ["arp", "-a"] if sys.platform.lower() == "win32" else ["arp", "-an"]
     try:
-        output = subprocess.check_output(["arp", "-a"], stderr=subprocess.DEVNULL, text=True)
+        output = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
         # Patterns for macOS: ? (192.168.1.1) at 00:11:22:33:44:55 on en0 ifscope [ethernet]
         # macOS may also output short-form MACs like 0:0:5e:0:1:1
         # Patterns for Linux: hostname (192.168.1.1) at 00:11:22:33:44:55 [ether] on eth0
@@ -95,7 +100,7 @@ def parse_system_arp_table() -> dict[str, str]:
     except FileNotFoundError:
         logger.error("'arp' command not found — ARP table parsing unavailable")
     except subprocess.SubprocessError:
-        logger.debug("Failed to run 'arp -a'", exc_info=True)
+        logger.debug("Failed to run %s", " ".join(cmd), exc_info=True)
     return arp_map
 
 
@@ -195,6 +200,13 @@ class NetworkScanner:
 
         # 2. Parse system ARP table
         arp_map = parse_system_arp_table()
+
+        if not arp_map and sys.platform.lower() == "darwin":
+            raise ScanPermissionError(
+                "System ARP table returned no entries. On macOS, ensure Local Network access is "
+                "enabled for your terminal and that scan-m0de is running under an Apple-signed "
+                "Python (e.g. `uv tool install --reinstall --python /usr/bin/python3 --editable .`)."
+            )
 
         # Gather active hosts (either responded to ping or present in ARP map)
         active_ips = set()
