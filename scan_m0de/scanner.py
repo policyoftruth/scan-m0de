@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from scan_m0de.discovery import (
     infer_device_category,
     probe_mdns,
     probe_ssdp,
+    sanitize_network_string,
 )
 from scan_m0de.oui import lookup_oui
 
@@ -27,6 +29,18 @@ COMMON_PORTS = [22, 80, 443, 53, 445, 8080, 8443]
 
 # Reject subnets larger than /16 to prevent accidental resource exhaustion
 MIN_PREFIX_LENGTH = 16
+
+# Trusted system directories for resolving OS binaries (SEC-06: prevent PATH hijacking)
+TRUSTED_BIN_PATH = "/sbin:/usr/sbin:/bin:/usr/bin"
+
+
+def _resolve_system_binary(name: str) -> str:
+    """Resolve an OS utility from trusted system directories before falling back to PATH."""
+    if sys.platform.lower() != "win32":
+        resolved = shutil.which(name, path=TRUSTED_BIN_PATH)
+        if resolved:
+            return resolved
+    return name
 
 
 def validate_subnet(subnet: str) -> str:
@@ -79,7 +93,8 @@ class ScanPermissionError(RuntimeError):
 def parse_system_arp_table() -> dict[str, str]:
     """Parse local OS ARP table (`arp -an` on Unix, `arp -a` on Windows) into IP -> MAC (uppercase)."""
     arp_map = {}
-    cmd = ["arp", "-a"] if sys.platform.lower() == "win32" else ["arp", "-an"]
+    arp_bin = _resolve_system_binary("arp")
+    cmd = [arp_bin, "-a"] if sys.platform.lower() == "win32" else [arp_bin, "-an"]
     try:
         output = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
         # Patterns for macOS: ? (192.168.1.1) at 00:11:22:33:44:55 on en0 ifscope [ethernet]
@@ -106,6 +121,13 @@ def parse_system_arp_table() -> dict[str, str]:
 
 def ping_host(ip: str, timeout: float = 2.0) -> bool:
     """Send single ICMP echo ping packet to populate ARP cache and check reachability."""
+    try:
+        validated_ip = str(ipaddress.IPv4Address(ip))
+    except ValueError:
+        logger.debug("Refusing to ping invalid IPv4 address: %r", ip)
+        return False
+
+    ping_bin = _resolve_system_binary("ping")
     param = "-n" if sys.platform.lower() == "win32" else "-c"
     timeout_flag = (
         "-w"
@@ -115,7 +137,7 @@ def ping_host(ip: str, timeout: float = 2.0) -> bool:
     # macOS -W is in milliseconds, Linux -w is in seconds
     timeout_val = "1000" if sys.platform.lower() == "darwin" else "1"
 
-    cmd = ["ping", param, "1", timeout_flag, timeout_val, ip]
+    cmd = [ping_bin, param, "1", timeout_flag, timeout_val, validated_ip]
     try:
         res = subprocess.run(
             cmd,
@@ -136,7 +158,7 @@ def resolve_hostname(ip: str) -> str:
     """Attempt reverse DNS resolution for IP address."""
     try:
         hostname, _, _ = socket.gethostbyaddr(ip)
-        return hostname
+        return sanitize_network_string(hostname)
     except socket.herror:
         return ""
     except socket.gaierror:
@@ -279,6 +301,9 @@ class NetworkScanner:
                     vendor = ssdp_info["manufacturer"]
                 elif "brother" in hostname.lower():
                     vendor = "Brother"
+
+                hostname = sanitize_network_string(hostname)
+                vendor = sanitize_network_string(vendor) or "Unknown"
 
                 # Auto-infer device category
                 category = infer_device_category(

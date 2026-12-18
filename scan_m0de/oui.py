@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import logging
+import os
+import stat
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -20,6 +25,10 @@ CACHE_FILE = CACHE_DIR / "ieee_oui.csv"
 
 # Auto-refresh if cache is older than 30 days
 CACHE_MAX_AGE_DAYS = 30
+
+# Download safety bounds (SEC-07): current IEEE CSV is ~4 MB / ~38k entries
+MAX_OUI_BYTES = 15 * 1024 * 1024
+MIN_OUI_ENTRIES = 1000
 
 # ---------------------------------------------------------------------------
 # Curated friendly-name overlay
@@ -414,8 +423,24 @@ FRIENDLY_NAMES: dict[str, str] = {
 # IEEE OUI database loader
 # ---------------------------------------------------------------------------
 
-# Module-level cache so we only parse the file once per process
+# Module-level cache & lock so concurrent scanner threads never race on downloads (SEC-07)
 _ieee_db: dict[str, str] | None = None
+_ieee_lock = threading.Lock()
+
+
+def _ensure_secure_cache_dir() -> None:
+    """Create CACHE_DIR if needed and enforce owner-only (0700) permissions."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        current = CACHE_DIR.stat().st_mode
+        if current & (stat.S_IRWXG | stat.S_IRWXO):
+            CACHE_DIR.chmod(0o700)
+
+
+def _has_valid_ieee_header(data: bytes) -> bool:
+    """Verify the downloaded payload starts with the expected IEEE OUI CSV header."""
+    first_line = data.split(b"\n", 1)[0].decode("utf-8", errors="ignore").lower()
+    return "assignment" in first_line and "organization name" in first_line
 
 
 def _parse_ieee_csv(filepath: Path) -> dict[str, str]:
@@ -440,22 +465,63 @@ def _parse_ieee_csv(filepath: Path) -> dict[str, str]:
 
 
 def _download_ieee_db() -> bool:
-    """Download the IEEE OUI CSV to the local cache. Returns True on success."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    """Download and validate the IEEE OUI CSV to the local cache. Returns True on success."""
+    _ensure_secure_cache_dir()
     logger.info("Downloading IEEE OUI database from %s ...", IEEE_OUI_URL)
+    tmp_path: Path | None = None
     try:
         req = urllib.request.Request(IEEE_OUI_URL, headers={"User-Agent": "scan-m0de/0.1"})
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = resp.read()
-        # Atomic write: write to temp file then rename
-        tmp_file = CACHE_FILE.with_suffix(".tmp")
-        tmp_file.write_bytes(data)
-        tmp_file.rename(CACHE_FILE)
-        logger.info("IEEE OUI database cached at %s (%d bytes)", CACHE_FILE, len(data))
+            data = resp.read(MAX_OUI_BYTES + 1)
+
+        if len(data) > MAX_OUI_BYTES:
+            logger.warning(
+                "Refusing IEEE OUI download exceeding %d bytes limit",
+                MAX_OUI_BYTES,
+            )
+            return False
+
+        if not _has_valid_ieee_header(data):
+            logger.warning("Downloaded IEEE OUI payload failed CSV header validation")
+            return False
+
+        # Write to a unique owner-only temp file, validate parsed entries, then atomically replace
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=CACHE_DIR,
+            prefix="ieee_oui_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+
+        parsed = _parse_ieee_csv(tmp_path)
+        if len(parsed) < MIN_OUI_ENTRIES:
+            logger.warning(
+                "Downloaded IEEE OUI payload has too few valid entries (%d < %d); preserving existing cache",
+                len(parsed),
+                MIN_OUI_ENTRIES,
+            )
+            tmp_path.unlink(missing_ok=True)
+            return False
+
+        os.replace(tmp_path, CACHE_FILE)
+        tmp_path = None
+        logger.info(
+            "IEEE OUI database cached at %s (%d bytes, %d entries)",
+            CACHE_FILE,
+            len(data),
+            len(parsed),
+        )
         return True
     except (urllib.error.URLError, OSError, TimeoutError) as e:
         logger.warning("Failed to download IEEE OUI database: %s", e)
         return False
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 def _cache_is_stale() -> bool:
@@ -467,32 +533,39 @@ def _cache_is_stale() -> bool:
 
 
 def _get_ieee_db() -> dict[str, str]:
-    """Get the IEEE OUI database, downloading if needed. Returns cached dict."""
+    """Get the IEEE OUI database, downloading if needed. Thread-safe."""
     global _ieee_db
     if _ieee_db is not None:
         return _ieee_db
 
-    # Auto-download if cache is missing or stale
-    if _cache_is_stale():
-        _download_ieee_db()
+    with _ieee_lock:
+        if _ieee_db is not None:
+            return _ieee_db
 
-    if CACHE_FILE.exists():
-        _ieee_db = _parse_ieee_csv(CACHE_FILE)
-        logger.info("Loaded %d entries from IEEE OUI database", len(_ieee_db))
-    else:
-        _ieee_db = {}
-        logger.warning("No IEEE OUI database available — only curated vendor names will be used")
+        # Auto-download if cache is missing or stale
+        if _cache_is_stale():
+            _download_ieee_db()
 
-    return _ieee_db
+        if CACHE_FILE.exists():
+            _ieee_db = _parse_ieee_csv(CACHE_FILE)
+            logger.info("Loaded %d entries from IEEE OUI database", len(_ieee_db))
+        else:
+            _ieee_db = {}
+            logger.warning(
+                "No IEEE OUI database available — only curated vendor names will be used"
+            )
+
+        return _ieee_db
 
 
 def update_ieee_db() -> bool:
     """Force re-download of the IEEE OUI database. Returns True on success."""
     global _ieee_db
-    success = _download_ieee_db()
-    if success:
-        _ieee_db = None  # force reload on next lookup
-    return success
+    with _ieee_lock:
+        success = _download_ieee_db()
+        if success:
+            _ieee_db = None  # force reload on next lookup
+        return success
 
 
 def get_oui_stats() -> dict[str, int]:

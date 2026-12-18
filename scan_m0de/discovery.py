@@ -10,6 +10,7 @@ import socket
 import ssl
 import struct
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +22,18 @@ logger = logging.getLogger(__name__)
 # Maximum response sizes for untrusted LAN HTTP/XML fetches
 MAX_SSDP_XML_BYTES = 65_536
 MAX_HTTP_TITLE_BYTES = 4096
+
+# Bounds for multicast discovery receive loops (SEC-04)
+MAX_MULTICAST_RESPONSES = 512
+MAX_MULTICAST_PACKETS = 2048
+
+# Maximum length for network-sourced metadata strings (SEC-05)
+MAX_NETWORK_STRING_LEN = 128
+
+# Strip ANSI CSI, OSC, and 2-byte escape sequences
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
+)
 
 # Reject XML documents containing DTD or entity declarations (defense against entity expansion DoS)
 _XML_DTD_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
@@ -87,6 +100,19 @@ def _is_safe_ssdp_location(loc: str, expected_ip: str) -> bool:
         return False
 
 
+def sanitize_network_string(value: str, max_len: int = MAX_NETWORK_STRING_LEN) -> str:
+    """Strip ANSI escape sequences, control/BiDi chars, and cap length on untrusted LAN strings."""
+    if not value:
+        return ""
+    no_ansi = _ANSI_ESCAPE_RE.sub("", value)
+    cleaned = "".join(
+        " " if ch in ("\t", "\n", "\r") else ch
+        for ch in no_ansi
+        if ch in ("\t", "\n", "\r") or unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    return " ".join(cleaned.split()).strip()[:max_len]
+
+
 def _parse_ssdp_xml(raw_xml: bytes) -> dict[str, str]:
     """Parse UPnP device description XML after rejecting DTD/entity declarations."""
     if not raw_xml or _XML_DTD_RE.search(raw_xml):
@@ -101,10 +127,12 @@ def _parse_ssdp_xml(raw_xml: bytes) -> dict[str, str]:
     }
     for elem in xml_root.iter():
         tag = elem.tag.split("}")[-1]
-        if tag in key_map and elem.text and elem.text.strip():
-            key = key_map[tag]
-            if key not in dev_info:
-                dev_info[key] = elem.text.strip()
+        if tag in key_map and elem.text:
+            cleaned_val = sanitize_network_string(elem.text)
+            if cleaned_val:
+                key = key_map[tag]
+                if key not in dev_info:
+                    dev_info[key] = cleaned_val
     return dev_info
 
 
@@ -169,9 +197,16 @@ def probe_ssdp(timeout: float = 1.2) -> dict[str, dict[str, str]]:
 
     try:
         sock.sendto(search_msg.encode("utf-8"), ("239.255.255.250", 1900))
-        while True:
+        deadline = time.monotonic() + timeout
+        packets_seen = 0
+        while packets_seen < MAX_MULTICAST_PACKETS and len(raw_responses) < MAX_MULTICAST_RESPONSES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
             try:
                 data, addr = sock.recvfrom(2048)
+                packets_seen += 1
                 ip = addr[0]
                 if ip not in raw_responses:
                     text = data.decode("utf-8", errors="ignore")
@@ -179,7 +214,9 @@ def probe_ssdp(timeout: float = 1.2) -> dict[str, dict[str, str]]:
                     server_match = re.search(r"SERVER:\s*([^\r\n]+)", text, re.IGNORECASE)
                     raw_responses[ip] = {
                         "location": loc_match.group(1).strip() if loc_match else "",
-                        "server": server_match.group(1).strip() if server_match else "",
+                        "server": (
+                            sanitize_network_string(server_match.group(1)) if server_match else ""
+                        ),
                     }
             except socket.timeout:
                 break
@@ -280,7 +317,7 @@ def _parse_mdns_response(data: bytes) -> dict[str, str]:
 
             if rtype == 12:  # PTR record
                 target, _ = _decode_dns_labels(data, offset)
-                instance = target.split("._")[0]
+                instance = sanitize_network_string(target.split("._")[0])
                 if instance and not instance.startswith("_"):
                     info["instance_name"] = instance
 
@@ -294,14 +331,22 @@ def _parse_mdns_response(data: bytes) -> dict[str, str]:
                         entry_lower = entry.lower()
                         # Google Cast / AirPlay friendly name: fn=...
                         if entry_lower.startswith("fn="):
-                            info["friendly_name"] = entry[3:].strip()
+                            cleaned = sanitize_network_string(entry[3:])
+                            if cleaned:
+                                info["friendly_name"] = cleaned
                         # Model name: md=... or model=...
                         elif entry_lower.startswith("md="):
-                            info["model_name"] = entry[3:].strip()
+                            cleaned = sanitize_network_string(entry[3:])
+                            if cleaned:
+                                info["model_name"] = cleaned
                         elif entry_lower.startswith("model="):
-                            info["model_name"] = entry[6:].strip()
+                            cleaned = sanitize_network_string(entry[6:])
+                            if cleaned:
+                                info["model_name"] = cleaned
                         elif entry_lower.startswith("name="):
-                            info["friendly_name"] = entry[5:].strip()
+                            cleaned = sanitize_network_string(entry[5:])
+                            if cleaned:
+                                info["friendly_name"] = cleaned
                     pos += 1 + tlen
 
             offset = rdata_end
@@ -352,10 +397,19 @@ def probe_mdns(timeout: float = 1.2) -> dict[str, dict[str, str]]:
             with contextlib.suppress(OSError):
                 sock.sendto(build_query(svc), ("224.0.0.251", 5353))
 
-        while True:
+        deadline = time.monotonic() + timeout
+        packets_seen = 0
+        while packets_seen < MAX_MULTICAST_PACKETS:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
             try:
                 data, addr = sock.recvfrom(4096)
+                packets_seen += 1
                 ip = addr[0]
+                if ip not in devices and len(devices) >= MAX_MULTICAST_RESPONSES:
+                    continue
                 parsed = _parse_mdns_response(data)
                 if parsed:
                     if ip not in devices:
@@ -409,7 +463,7 @@ def fetch_http_title(ip: str, open_ports: list[int], timeout: float = 0.6) -> st
                 parser = _TitleParser()
                 parser.feed(chunk)
                 parser.close()
-                title = parser.title
+                title = sanitize_network_string(parser.title)
                 # Filter out useless generic titles
                 if title and title.lower() not in (
                     "index of /",

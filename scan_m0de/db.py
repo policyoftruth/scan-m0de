@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
+import os
+import shutil
 import sqlite3
 import stat
 from datetime import datetime, timedelta
@@ -18,6 +21,41 @@ DEFAULT_RANDOMIZED_PRUNE_DAYS = 7
 RANDOMIZED_MAC_VENDOR = "Private/Randomized MAC"
 
 
+def _ensure_secure_dir(path: Path) -> None:
+    """Create directory if missing and enforce owner-only (0700) permissions (SEC-08)."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        current = path.stat().st_mode
+        if current & (stat.S_IRWXG | stat.S_IRWXO):
+            path.chmod(0o700)
+
+
+def _is_owned_by_current_user(path: Path) -> bool:
+    """Return True if path is a regular non-symlink file owned by the current user."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    if hasattr(os, "getuid"):
+        try:
+            return path.stat().st_uid == os.getuid()
+        except OSError:
+            return False
+    return True
+
+
+def _copy_file_secure(src: Path, dst: Path) -> None:
+    """Copy src to dst creating dst atomically with owner-only (0600) permissions."""
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with contextlib.suppress(AttributeError, OSError):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as dst_f, open(src, "rb") as src_f:
+            shutil.copyfileobj(src_f, dst_f)
+    except Exception:
+        with contextlib.suppress(OSError):
+            dst.unlink(missing_ok=True)
+        raise
+
+
 def resolve_db_path(custom_path: Path | None = None) -> Path:
     """Resolve database path: explicit arg -> existing local DB -> persistent global storage."""
     if custom_path:
@@ -26,15 +64,11 @@ def resolve_db_path(custom_path: Path | None = None) -> Path:
     local_db = Path("devices.db")
     global_db = DEFAULT_DB_PATH
 
-    # If global DB doesn't exist yet, but local devices.db exists in current directory,
-    # seamlessly copy it to global storage so existing scans and labels are preserved.
-    if not global_db.exists() and local_db.exists() and local_db.is_file():
+    # If global DB doesn't exist yet, migrate a user-owned local devices.db securely
+    if not global_db.exists() and _is_owned_by_current_user(local_db):
         try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            import shutil
-
-            shutil.copy2(local_db, global_db)
-            global_db.chmod(0o600)
+            _ensure_secure_dir(DATA_DIR)
+            _copy_file_secure(local_db, global_db)
         except OSError:
             return local_db.resolve()
 
@@ -50,17 +84,24 @@ class Database:
     def _ensure_secure_file(self):
         """Create the database file with restrictive permissions (owner-only) if it doesn't exist."""
         db_file = Path(self.db_path)
-        db_file.parent.mkdir(parents=True, exist_ok=True)
+        if db_file.parent == DATA_DIR or db_file.parent.resolve() == DATA_DIR.resolve():
+            _ensure_secure_dir(db_file.parent)
+        else:
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+
         if not db_file.exists():
-            db_file.touch(mode=0o600)
+            fd = os.open(db_file, os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                with contextlib.suppress(AttributeError, OSError):
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         else:
             # Tighten permissions on existing files
-            try:
+            with contextlib.suppress(OSError):
                 current = db_file.stat().st_mode
                 if current & (stat.S_IRGRP | stat.S_IWGRP | stat.S_IROTH | stat.S_IWOTH):
                     db_file.chmod(0o600)
-            except OSError:
-                pass
 
     def get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
